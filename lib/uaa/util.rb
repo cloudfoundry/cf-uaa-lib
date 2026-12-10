@@ -181,8 +181,8 @@ class Util
   # Parses a JSON string.
   # @param style (see Util.hash_key)
   # @return [Hash] parsed data
-  def self.json_parse(str, style = nil)
-    hash_keys!(JSON.parse(str), style) if str && !str.empty?
+  def self.json_parse(str, style = nil, **json_options)
+    hash_keys!(JSON.parse(str, **json_options), style) if str && !str.empty?
   rescue Exception
     raise DecodeError, "json decoding error"
   end
