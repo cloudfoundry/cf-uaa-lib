@@ -58,6 +58,19 @@ describe Scim do
     result['id'].should == 'id12345'
   end
 
+  it 'uses the last value for duplicate fields in a client list response' do
+    subject.set_request_handler do |url, method, _body, _headers|
+      expect(url).to eq("#{@target}/oauth/clients")
+      expect(method).to eq(:get)
+      [200, '{"resources":[{"client_id":"identity","autoapprove":["openid"],"autoapprove":false}]}',
+       {'content-type' => 'application/json'}]
+    end
+
+    expect(subject.query(:client).fetch('resources')).to eq(
+      [{'client_id' => 'identity', 'autoapprove' => false}]
+    )
+  end
+
   it 'gets client meta' do
     subject.set_request_handler do |url, method, body, headers|
       url.should == "#{@target}/oauth/clients/id12345/meta"

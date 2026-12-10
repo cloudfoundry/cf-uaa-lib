@@ -93,9 +93,9 @@ module Http
 
   private
 
-  def json_get(target, path = nil, style = nil, headers = {})
+  def json_get(target, path = nil, style = nil, headers = {}, json_options = {})
     raise ArgumentError unless style.nil? || style.is_a?(Symbol)
-    json_parse_reply(style, *http_get(target, path, headers.merge('accept' => JSON_UTF8)))
+    json_parse_reply(style, *http_get(target, path, headers.merge('accept' => JSON_UTF8)), json_options)
   end
 
   def json_post(target, path, body, headers = {})
@@ -110,7 +110,7 @@ module Http
     http_patch(target, path, Util.json(body), headers.merge('content-type' => JSON_UTF8))
   end
 
-  def json_parse_reply(style, status, body, headers)
+  def json_parse_reply(style, status, body, headers, json_options = {})
     raise ArgumentError unless style.nil? || style.is_a?(Symbol)
     unless [200, 201, 204, 400, 401, 403, 409, 422].include? status
       raise (status == 404 ? NotFound : BadResponse), "invalid status response: #{status}"
@@ -119,7 +119,7 @@ module Http
           headers['content-type'] !~ /application\/json/i)
       raise BadResponse, 'received invalid response content or type'
     end
-    parsed_reply = Util.json_parse(body, style)
+    parsed_reply = Util.json_parse(body, style, **json_options)
     if status >= 400
       raise parsed_reply && parsed_reply['error'] == 'invalid_token' ?
           InvalidToken.new(parsed_reply) : TargetError.new(parsed_reply), 'error response'

@@ -235,8 +235,9 @@ class Scim
       query['attributes'] = Util.strlist(attrs, ",")
     end
     qstr = query.empty?? '': "?#{Util.encode_form(query)}"
-    info = json_get(@target, "#{type_info(type, :path)}#{qstr}",
-        @key_style,  headers)
+    # Older UAA versions can emit duplicate fields in client-list responses.
+    json_options = type == :client ? {allow_duplicate_key: true} : {}
+    info = json_get(@target, "#{type_info(type, :path)}#{qstr}", @key_style, headers, json_options)
     unless info.is_a?(Hash) && info[rk = jkey(:resources)].is_a?(Array)
 
       # hide client endpoints that are not yet scim compatible
