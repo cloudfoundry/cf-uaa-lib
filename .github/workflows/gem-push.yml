@@ -1,24 +1,151 @@
-name: Ruby Gem
+name: Release Ruby Gem
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: Version bump
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+
+run-name: Release cf-uaa-lib (${{ inputs.bump_type }})
+
+concurrency:
+  group: cf-uaa-lib-release
+  cancel-in-progress: false
 
 jobs:
-  push:
-    name: Push gem to RubyGems.org
+  release:
+    name: Publish cf-uaa-lib
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
 
     permissions:
-      id-token: write # IMPORTANT: this permission is mandatory for trusted publishing
-      contents: write # IMPORTANT: this permission is required for `rake release` to push the release tag
+      id-token: write
+      contents: write
 
     steps:
-      # Set up
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
+          ruby-version: '4.0'
           bundler-cache: true
-          ruby-version: ruby
 
-      # Release
-      - uses: rubygems/release-gem@v1
+      - name: Prepare release version
+        id: version
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(git tag --list --format='%(refname:short) %(subject)' |
+            awk -v run="$GITHUB_RUN_ID" '$0 == $1 " Release run " run { print $1 }')
+          if [[ -n "$tag" ]]; then
+            git checkout --detach "$tag"
+          else
+            if [[ "$(git rev-parse origin/master)" != "$GITHUB_SHA" ]]; then
+              echo "::error::master has moved since dispatch. Start a new release from master."
+              exit 1
+            fi
+
+            previous_tag=$(git tag --list 'v*' --sort=-version:refname |
+              awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found=1 }')
+            if [[ -z "$previous_tag" ]] ||
+              [[ "$(gh release view "$previous_tag" --json isDraft --jq '.isDraft')" != "false" ]]; then
+              echo "::error::The latest stable tag must have a published GitHub release. Finish that release first."
+              exit 1
+            fi
+
+            version=$(ruby - "$BUMP_TYPE" "${previous_tag#v}" <<'RUBY'
+          bump, previous = ARGV
+          major, minor, patch = previous.split(".").map(&:to_i)
+          version = case bump
+                    when "patch" then "#{major}.#{minor}.#{patch + 1}"
+                    when "minor" then "#{major}.#{minor + 1}.0"
+                    when "major" then "#{major + 1}.0.0"
+                    else abort "Unknown version bump: #{bump}"
+                    end
+
+          path = "lib/uaa/version.rb"
+          source = File.read(path)
+          updated = source.sub(/^( +VERSION = )'\d+\.\d+\.\d+'$/) { "#{$1}'#{version}'" }
+          abort "Could not find VERSION in #{path}" unless $~
+          File.write(path, updated)
+          puts version
+          RUBY
+            )
+            tag="v$version"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Test and build the gem
+        run: |
+          bundle exec rake test build
+
+      - name: Check RubyGems
+        id: rubygems
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' \
+            "https://rubygems.org/api/v2/rubygems/cf-uaa-lib/versions/${TAG#v}.json")
+          case "$status" in
+            200)
+              if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+                echo "::error::RubyGems already has $TAG, but this run has no release tag."
+                exit 1
+              fi
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::RubyGems version lookup returned HTTP $status"; exit 1 ;;
+          esac
+
+      - name: Push release commit and tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [[ "$(git rev-parse "$TAG^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+              echo "::error::Release tag $TAG does not point to the checked-out commit."
+              exit 1
+            fi
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- lib/uaa/version.rb; then
+            git add lib/uaa/version.rb
+            git commit -m "Bump cf-uaa-lib to ${TAG#v}"
+          fi
+
+          git tag -a "$TAG" -m "Release run $GITHUB_RUN_ID"
+          git push --atomic origin HEAD:refs/heads/master "refs/tags/$TAG"
+
+      - name: Publish to RubyGems
+        if: steps.rubygems.outputs.published == 'false'
+        uses: rubygems/release-gem@v1
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if url=$(gh release view "$TAG" --json url,isDraft --jq 'select(.isDraft == false) | .url'); then
+            if [[ -z "$url" ]]; then
+              echo "::error::Publish the existing draft GitHub release for $TAG, then rerun this job."
+              exit 1
+            fi
+          else
+            url=$(gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes)
+          fi
+          echo "Released cf-uaa-lib $TAG: $url" >> "$GITHUB_STEP_SUMMARY"
