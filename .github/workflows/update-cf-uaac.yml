@@ -1,0 +1,95 @@
+name: Update cf-uaac
+
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [Release Ruby Gem]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-release:
+    name: Identify the published gem version
+    if: >-
+      github.repository == 'cloudfoundry/cf-uaa-lib' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Identify the published gem version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          tag="$PUBLISHED_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            # Releases created with GITHUB_TOKEN do not trigger a release workflow.
+            tag=$(git tag --list --format='%(refname:short) %(subject)' |
+              awk -v run="$RELEASE_RUN_ID" '$0 == $1 " Release run " run { print $1 }')
+            if [[ -z "$tag" ]]; then
+              echo "No release tag was created by run $RELEASE_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected one stable release tag."
+            exit 1
+          fi
+
+          stable=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease --jq '(.isDraft or .isPrerelease) | not')
+          if [[ "$stable" != true ]]; then
+            echo "$tag is not a published stable GitHub release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! curl --fail --silent --show-error --retry 3 --max-time 15 --output /dev/null \
+            "https://rubygems.org/api/v2/rubygems/cf-uaa-lib/versions/${tag#v}.json"; then
+            echo "::error::Could not confirm cf-uaa-lib ${tag#v} on RubyGems."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  update-cf-uaac:
+    name: Open cf-uaac dependency PR
+    needs: resolve-release
+    if: needs.resolve-release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: update-cf-uaac-${{ needs.resolve-release.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Open dependency PR
+        env:
+          GH_TOKEN: ${{ secrets.CF_UAAC_PR_TOKEN }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set CF_UAAC_PR_TOKEN to a GitHub bot token with Contents and Pull requests write access to cloudfoundry/cf-uaac."
+            exit 1
+          fi
+          timeout --kill-after=10s 3m bash .github/scripts/open-cf-uaac-pr.sh "$TAG"
